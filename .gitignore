@@ -6,3 +6,4 @@ __pycache__/
 *.csv
 benchmark_output*/
 .DS_Store
+stone_age_game/headless_runs/
