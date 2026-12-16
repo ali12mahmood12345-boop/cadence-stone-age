@@ -31,9 +31,10 @@ _parser.add_argument("--seed", type=int, default=42,
 _parser.add_argument("--policy", choices=("cadence", "random", "scripted", "qlearn"), default="cadence",
                      help="who chooses: the Cadence brain, uniform random, the scripted reference, "
                           "or a tabular Q-learner on a coarse grid of the same observation")
-_parser.add_argument("--reward", choices=("game", "homeostatic"), default="game",
-                     help="game: the game's own rewards; homeostatic: the drop in the body's need "
-                          "deficit over each decision, and -10 at death")
+_parser.add_argument("--reward", choices=("homeostatic", "game"), default="homeostatic",
+                     help="homeostatic: the drop in the body's need deficit over each decision, and "
+                          "-10 at death; an action that happens at once (eat, craft, build) happens "
+                          "once a decision. game: the first version's rewards, an action on every frame")
 _parser.add_argument("--options", default="{}",
                      help='extra Brain.compose options as JSON, e.g. \'{"recall_heads": 2}\'')
 _parser.add_argument("--space", action="store_true",
@@ -41,7 +42,7 @@ _parser.add_argument("--space", action="store_true",
 _parser.add_argument("--rest", type=int, default=0,
                      help="lessons of rest at each morning (needs recall_consolidation in --options)")
 _parser.add_argument("--fixed-rewards", action="store_true",
-                     help="an action that happens at once (eat, craft, build) happens once a decision, "
+                     help="with --reward game: an action that happens at once happens once a decision, "
                           "and a safe sleep pays once when energy reaches 88")
 _parser.add_argument("--fresh", action="store_true",
                      help="start a new brain even if a checkpoint exists")
@@ -49,6 +50,7 @@ _parser.add_argument("--out", default=None,
                      help="folder for the checkpoint, stats, curve and per-life log")
 ARGS, _unknown = _parser.parse_known_args()
 HEADLESS = ARGS.headless
+ONCE = ARGS.fixed_rewards or ARGS.reward == "homeostatic"  # an at-once action happens once a decision
 
 if HEADLESS:
     os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
@@ -73,8 +75,8 @@ DECISION_INTERVAL = 0.55
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-BRAIN_PATH = os.path.join(BASE_DIR, "cadence_stone_age_brain_v1.npz")
-BRAIN_BACKUP = os.path.join(BASE_DIR, "cadence_stone_age_brain_v1_backup.npz")
+BRAIN_PATH = os.path.join(BASE_DIR, "cadence_stone_age_brain_v2.npz")
+BRAIN_BACKUP = os.path.join(BASE_DIR, "cadence_stone_age_brain_v2_backup.npz")
 STATS_PATH = os.path.join(BASE_DIR, "cadence_stone_age_stats.json")
 CURVE_PATH = os.path.join(BASE_DIR, "cadence_stone_age_runs.csv")
 
@@ -83,8 +85,8 @@ if OUT_DIR is None and HEADLESS:
     OUT_DIR = os.path.join(BASE_DIR, "headless_runs", f"{ARGS.policy}-seed{ARGS.seed}")
 if OUT_DIR is not None:
     os.makedirs(OUT_DIR, exist_ok=True)
-    BRAIN_PATH = os.path.join(OUT_DIR, "cadence_stone_age_brain_v1.npz")
-    BRAIN_BACKUP = os.path.join(OUT_DIR, "cadence_stone_age_brain_v1_backup.npz")
+    BRAIN_PATH = os.path.join(OUT_DIR, "cadence_stone_age_brain_v2.npz")
+    BRAIN_BACKUP = os.path.join(OUT_DIR, "cadence_stone_age_brain_v2_backup.npz")
     STATS_PATH = os.path.join(OUT_DIR, "cadence_stone_age_stats.json")
     CURVE_PATH = os.path.join(OUT_DIR, "cadence_stone_age_runs.csv")
 LIVES_PATH = os.path.join(OUT_DIR or BASE_DIR, "cadence_stone_age_lives.jsonl")
@@ -418,8 +420,12 @@ def create_brain():
     kwargs = dict(
         inputs=INPUTS,
         actions=len(ACTIONS),
-        modules=(32, 16),
         seed=ARGS.seed,
+        actor_gamma=0.995,   # wood gathered now pays off when the night comes
+        actor_keep=0.8,      # gathering takes several decisions in a row: a choice lasts
+        actor_entropy=0.02,  # keep trying what costs little: a fire needs wood and stone first
+        apical=0.1,          # the choice is heard in the cortex, but quietly
+        recall=False,        # the senses tell the whole situation: nothing to look up
     )
     if ARGS.space:
         kwargs["trained"] = [make_space_map()]
@@ -594,6 +600,17 @@ def observation():
         1.0 if is_night() else 0.0,
     ], dtype=np.float64)
 
+def end_of_life(reward, death):
+    """Pay the last choice and close the life. learn() ends it without choosing again:
+    step(..., done=True) would draw one more action on the dying view, and the next life
+    would be credited to it. A life that only ran out of time is worth what it still
+    promised."""
+    if brain is None or not pending:
+        return
+    last = observation().reshape(1, INPUTS)
+    brain.learn([float(reward)], [True], last,
+                bootstrap=None if death else brain.value(last))
+
 # ============================================================
 # BODY CONTROLLER
 # ============================================================
@@ -664,11 +681,11 @@ def execute_action(action, dt):
 
     reward = 0.003  # small reward for staying alive
 
-    # --fixed-rewards: the game runs an action on every frame, so without it an
-    # action that happens at once repeats about 33 times a decision (0.55 s at
-    # 60 fps): EAT eats every food and then pays -0.18 a frame, CRAFT_FIRE pays
-    # +1.8 once and -0.06 on each later frame. With it, it happens once.
-    if ARGS.fixed_rewards and action in INSTANT_ACTIONS:
+    # The game runs an action on every frame. Left so, an action that happens at
+    # once repeats about 33 times a decision (0.55 s at 60 fps): EAT eats every
+    # food and then pays -0.18 a frame, CRAFT_FIRE pays +1.8 once and -0.06 on
+    # each later frame. ONCE: it happens once.
+    if ONCE and action in INSTANT_ACTIONS:
         if instant_done:
             return reward
         instant_done = True
@@ -1067,7 +1084,7 @@ def execute_action(action, dt):
                 reward += 0.20 * dt
 
             if energy >= 88 and (
-                not ARGS.fixed_rewards or energy_before < 88
+                not ONCE or energy_before < 88
             ):
 
                 stats["safe_sleeps"] += 1
@@ -1483,11 +1500,7 @@ def end_life_at_cap():
     """Headless: a life still alive at --max-days ends without a death."""
     global pending, pending_reward
     if brain is not None and pending:
-        brain.step(
-            observation().reshape(1, INPUTS),
-            reward=np.asarray([float(pending_reward)], dtype=np.float64),
-            done=np.asarray([True], dtype=bool),
-        )
+        end_of_life(pending_reward, death=False)
         life_log["reward"] += float(pending_reward)
     pending = False
     pending_reward = 0.0
@@ -1633,25 +1646,7 @@ def finish_run(cause):
         DAY_LENGTH_SECONDS
     )
 
-    # Close the current Cadence action as terminal.
-    try:
-        if pending and brain is not None:
-            brain.step(
-                observation().reshape(
-                    1,
-                    INPUTS
-                ),
-                reward=np.asarray(
-                    [-10.0],
-                    dtype=np.float64
-                ),
-                done=np.asarray(
-                    [True],
-                    dtype=bool
-                ),
-            )
-    except Exception:
-        pass
+    end_of_life(-10.0, death=True)
 
     pending = False
     pending_reward = 0.0
@@ -2650,27 +2645,7 @@ while running:
     pygame.display.flip()
 
 # Save current continuation state.
-if brain is not None and pending:
-
-    try:
-
-        brain.step(
-            observation().reshape(
-                1,
-                INPUTS
-            ),
-            reward=np.asarray(
-                [float(pending_reward)],
-                dtype=np.float64
-            ),
-            done=np.asarray(
-                [True],
-                dtype=bool
-            ),
-        )
-
-    except Exception:
-        pass
+end_of_life(pending_reward, death=False)
 
 update_skill_scores()
 save_stats()
